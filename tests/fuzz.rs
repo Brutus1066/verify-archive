@@ -1,0 +1,167 @@
+//! Random changes to real zips: the check must never panic, hang or run away.
+//!
+//! A short run is part of the tests. For a long one:
+//! `FUZZ_ROUNDS=2000000 cargo test --release --test fuzz -- --nocapture`
+
+use std::io::Cursor;
+use std::time::{Duration, Instant};
+use verify_archive::{Limits, check_reader};
+
+/// xorshift64*: small, and the same on every machine.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        if n == 0 {
+            0
+        } else {
+            (self.next() % n as u64) as usize
+        }
+    }
+}
+
+fn seeds() -> Vec<Vec<u8>> {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let mut seeds: Vec<Vec<u8>> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| std::fs::read(e.unwrap().path()).unwrap())
+        .collect();
+    seeds.sort();
+    assert!(seeds.len() >= 4);
+    seeds
+}
+
+const BOUNDARIES: &[u64] = &[
+    0,
+    1,
+    0x7f,
+    0x80,
+    0xff,
+    0xffff,
+    0xffff_ffff,
+    0xffff_fffe,
+    30,
+    46,
+];
+
+fn mutate(rng: &mut Rng, bytes: &mut Vec<u8>, seeds: &[Vec<u8>]) {
+    for _ in 0..1 + rng.below(4) {
+        let len = bytes.len();
+        match rng.below(9) {
+            0 if len > 0 => {
+                let i = rng.below(len);
+                bytes[i] ^= 1 << rng.below(8);
+            }
+            1 if len > 0 => {
+                let i = rng.below(len);
+                bytes[i] = rng.next() as u8;
+            }
+            2 => {
+                let i = rng.below(len + 1);
+                let n = 1 + rng.below(16);
+                let junk: Vec<u8> = (0..n).map(|_| rng.next() as u8).collect();
+                bytes.splice(i..i, junk);
+            }
+            3 if len > 0 => {
+                let i = rng.below(len);
+                let n = 1 + rng.below((len - i).min(64));
+                bytes.drain(i..i + n);
+            }
+            4 if len > 0 => {
+                // Copy a piece of the file elsewhere: duplicated headers and records.
+                let i = rng.below(len);
+                let n = 1 + rng.below((len - i).min(128));
+                let piece = bytes[i..i + n].to_vec();
+                let at = rng.below(len + 1);
+                bytes.splice(at..at, piece);
+            }
+            5 => bytes.truncate(rng.below(len + 1)),
+            6 if len >= 4 => {
+                // A boundary value in what may be a size, count or offset field.
+                let i = rng.below(len - 1);
+                let v = BOUNDARIES[rng.below(BOUNDARIES.len())];
+                let width = if rng.below(2) == 0 || i + 4 > len {
+                    2
+                } else {
+                    4
+                };
+                bytes[i..i + width].copy_from_slice(&v.to_le_bytes()[..width]);
+            }
+            7 if len >= 4 => {
+                let i = rng.below(len - 3);
+                let sig: &[u8] = [
+                    &b"PK\x01\x02"[..],
+                    b"PK\x03\x04",
+                    b"PK\x05\x06",
+                    b"PK\x06\x06",
+                    b"PK\x06\x07",
+                    b"PK\x07\x08",
+                ][rng.below(6)];
+                bytes[i..i + 4].copy_from_slice(sig);
+            }
+            _ => {
+                // Join with another seed, before or after.
+                let other = &seeds[rng.below(seeds.len())];
+                if rng.below(2) == 0 {
+                    bytes.extend_from_slice(other);
+                } else {
+                    bytes.splice(0..0, other.iter().copied());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn random_changes() {
+    let rounds: u64 = std::env::var("FUZZ_ROUNDS")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(20_000);
+    let seed: u64 = std::env::var("FUZZ_SEED")
+        .ok()
+        .and_then(|r| r.parse().ok())
+        .unwrap_or(0x5eed);
+    let seeds = seeds();
+    let limits = Limits {
+        max_size: 64 << 20,
+        max_entries: 100_000,
+        max_seconds: 10,
+    };
+    let mut rng = Rng(seed | 1);
+    let started = Instant::now();
+    let mut slowest = Duration::ZERO;
+    for round in 0..rounds {
+        let mut bytes = seeds[rng.below(seeds.len())].clone();
+        mutate(&mut rng, &mut bytes, &seeds);
+        let one = Instant::now();
+        let result = std::panic::catch_unwind(|| check_reader(Cursor::new(&bytes), &limits));
+        let took = one.elapsed();
+        if result.is_err() || took > Duration::from_secs(2) {
+            let path = std::env::temp_dir().join(format!("verify-archive-fuzz-{round}.zip"));
+            std::fs::write(&path, &bytes).unwrap();
+            panic!(
+                "round {round} {} after {took:?}; input saved to {}",
+                if result.is_err() {
+                    "panicked"
+                } else {
+                    "was slow"
+                },
+                path.display()
+            );
+        }
+        result.unwrap().unwrap();
+        slowest = slowest.max(took);
+    }
+    println!(
+        "{rounds} rounds in {:?}, slowest {slowest:?}",
+        started.elapsed()
+    );
+}

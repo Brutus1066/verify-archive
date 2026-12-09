@@ -23,7 +23,7 @@ const MAX16: u64 = 0xffff;
 const MAX32: u64 = 0xffff_ffff;
 const CHUNK: usize = 1 << 16;
 /// Largest index read into memory.
-const MAX_INDEX: u64 = 1 << 30;
+const MAX_INDEX: u64 = 1 << 28;
 /// Methods that real zips use, for telling a header from random bytes.
 const KNOWN_METHODS: &[u16] = &[0, 1, 6, 8, 9, 12, 14, 19, 93, 95, 96, 97, 98, 99];
 
@@ -392,6 +392,10 @@ impl<R: Read + Seek> Zip<R> {
         };
 
         for raw in &mut raws {
+            // Stopping here, not later: with headers missing, every gap would look hidden.
+            if self.out_of_time() {
+                return Ok(raws.iter().map(entry).collect());
+            }
             if let Some(span) = self.read_local(raw)? {
                 spans.push(span);
             }
@@ -705,66 +709,48 @@ impl<R: Read + Seek> Zip<R> {
     }
 
     /// The first believable entry header, and whether a believable index record, in a range.
+    /// Works from one buffer per megabyte, so a file full of fake signatures stays fast.
     fn signatures(&mut self, start: u64, end: u64) -> io::Result<(Option<u64>, bool)> {
+        // Room after the range for a whole header and name.
+        const AHEAD: u64 = 46 + 1024;
         let mut index = false;
         let mut at = start;
         while at < end {
-            let n = (end - at).min(1 << 20) + 3;
-            let buf = self.src.get_some(at, n)?;
-            for i in 0..buf.len().saturating_sub(3) {
-                let pos = at + i as u64;
-                if pos >= end || buf[i] != b'P' || buf[i + 1] != b'K' {
+            if self.out_of_time() {
+                return Ok((None, index));
+            }
+            let n = (end - at).min(1 << 20);
+            let buf = self.src.get_some(at, n + AHEAD)?;
+            for i in 0..(n as usize).min(buf.len()) {
+                let rest = &buf[i..];
+                if !rest.starts_with(b"PK") {
                     continue;
                 }
-                match &buf[i..i + 4] {
-                    s if s == LOCAL && self.believable_local(pos)? => {
-                        return Ok((Some(pos), index));
-                    }
-                    s if s == CENTRAL && self.believable_central(pos)? => index = true,
-                    s if s == END && self.believable_end(pos)? => index = true,
-                    _ => {}
+                if rest.starts_with(LOCAL) && believable_local(rest) {
+                    return Ok((Some(at + i as u64), index));
                 }
+                index |= rest.starts_with(CENTRAL) && believable_central(rest);
+                index |=
+                    rest.starts_with(END) && believable_end(rest, self.src.len - (at + i as u64));
             }
-            at += (n - 3).max(1);
+            at += n;
         }
         Ok((None, index))
     }
 
-    fn believable_name(&mut self, at: u64, len: u64) -> io::Result<bool> {
-        Ok(len > 0
-            && len <= 1024
-            && self
-                .src
-                .get(at, len)?
-                .is_some_and(|n| n.iter().all(|&b| b >= 0x20 && b != 0x7f)))
-    }
-
-    fn believable_local(&mut self, at: u64) -> io::Result<bool> {
-        let Some(h) = self.src.get(at, 30)? else {
-            return Ok(false);
-        };
-        Ok(u16_at(&h, 4) <= 63
-            && KNOWN_METHODS.contains(&(u16_at(&h, 8) as u16))
-            && self.believable_name(at + 30, u16_at(&h, 26))?)
-    }
-
-    fn believable_central(&mut self, at: u64) -> io::Result<bool> {
-        let Some(h) = self.src.get(at, 46)? else {
-            return Ok(false);
-        };
-        Ok(u16_at(&h, 6) <= 63
-            && KNOWN_METHODS.contains(&(u16_at(&h, 10) as u16))
-            && self.believable_name(at + 46, u16_at(&h, 28))?)
-    }
-
-    fn believable_end(&mut self, at: u64) -> io::Result<bool> {
-        let Some(h) = self.src.get(at, 22)? else {
-            return Ok(false);
-        };
-        Ok(u16_at(&h, 4) == 0
-            && u16_at(&h, 6) == 0
-            && u16_at(&h, 8) == u16_at(&h, 10)
-            && at + 22 + u16_at(&h, 20) <= self.src.len)
+    /// True, and said once, when the time limit has passed.
+    fn out_of_time(&mut self) -> bool {
+        if self.started.elapsed().as_secs() <= self.limits.max_seconds {
+            return false;
+        }
+        if !self.stopped {
+            self.stopped = true;
+            self.limit(format!(
+                "stopped after {} minutes, the most allowed",
+                self.limits.max_seconds / 60
+            ));
+        }
+        true
     }
 
     fn measure_all(&mut self, raws: Vec<Raw>) -> io::Result<Vec<Entry>> {
@@ -935,6 +921,7 @@ impl<R: Read + Seek> Zip<R> {
             }
             m.size += made as u64;
             if m.size > allowance {
+                self.stopped = true;
                 self.limit(format!(
                     "stopped after unpacking {} in memory, the most allowed (see --max-size)",
                     bytes(self.limits.max_size)
@@ -942,11 +929,7 @@ impl<R: Read + Seek> Zip<R> {
                 m.end = End::Limit;
                 break;
             }
-            if self.started.elapsed().as_secs() > self.limits.max_seconds {
-                self.limit(format!(
-                    "stopped after {} minutes, the most allowed",
-                    self.limits.max_seconds / 60
-                ));
+            if self.out_of_time() {
                 m.end = End::Limit;
                 break;
             }
@@ -1023,4 +1006,33 @@ fn method_name(method: u64) -> &'static str {
         99 => "AES encryption",
         _ => "unknown",
     }
+}
+
+fn believable_name(name: Option<&[u8]>) -> bool {
+    name.is_some_and(|n| {
+        !n.is_empty() && n.len() <= 1024 && n.iter().all(|&b| b >= 0x20 && b != 0x7f)
+    })
+}
+
+fn believable_local(h: &[u8]) -> bool {
+    h.len() >= 30
+        && u16_at(h, 4) <= 63
+        && KNOWN_METHODS.contains(&(u16_at(h, 8) as u16))
+        && believable_name(h.get(30..30 + u16_at(h, 26) as usize))
+}
+
+fn believable_central(h: &[u8]) -> bool {
+    h.len() >= 46
+        && u16_at(h, 6) <= 63
+        && KNOWN_METHODS.contains(&(u16_at(h, 10) as u16))
+        && believable_name(h.get(46..46 + u16_at(h, 28) as usize))
+}
+
+/// `left` is the number of bytes from the record to the end of the file.
+fn believable_end(h: &[u8], left: u64) -> bool {
+    h.len() >= 22
+        && u16_at(h, 4) == 0
+        && u16_at(h, 6) == 0
+        && u16_at(h, 8) == u16_at(h, 10)
+        && 22 + u16_at(h, 20) <= left
 }

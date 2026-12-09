@@ -218,28 +218,78 @@ fn same_names(out: &mut Vec<Finding>, entries: &[Entry]) {
     }
 }
 
-fn links(out: &mut Vec<Finding>, entries: &[Entry]) {
-    let mut map: HashMap<String, &str> = HashMap::new();
-    for entry in entries {
-        if let Kind::Link(target) = &entry.kind {
-            map.insert(fold(&entry.name), target);
+/// Link paths as a tree of lower-case parts, so every step costs one lookup however
+/// deep the path is.
+struct Links<'a> {
+    children: HashMap<(usize, String), usize>,
+    /// The target, for nodes that are links.
+    targets: Vec<Option<&'a str>>,
+}
+
+impl<'a> Links<'a> {
+    const ROOT: usize = 0;
+
+    fn new(entries: &'a [Entry]) -> Self {
+        let mut links = Self {
+            children: HashMap::new(),
+            targets: vec![None],
+        };
+        for entry in entries {
+            if let Kind::Link(target) = &entry.kind {
+                let mut node = Self::ROOT;
+                for part in parts(&entry.name) {
+                    let next = links.targets.len();
+                    node = *links
+                        .children
+                        .entry((node, part.to_lowercase()))
+                        .or_insert(next);
+                    if node == next {
+                        links.targets.push(None);
+                    }
+                }
+                if node != Self::ROOT {
+                    links.targets[node] = Some(target);
+                }
+            }
         }
+        links
     }
-    if map.is_empty() {
+
+    /// The node for a part below `node`, if any link lies there or deeper.
+    fn child(&self, node: Option<usize>, part: &str) -> Option<usize> {
+        self.children.get(&(node?, part.to_lowercase())).copied()
+    }
+
+    fn target(&self, node: Option<usize>) -> Option<&'a str> {
+        self.targets[node?]
+    }
+}
+
+/// Steps all link-following may take, so a zip full of deep links cannot stall the check.
+const MAX_STEPS: usize = 50_000_000;
+
+fn links(out: &mut Vec<Finding>, entries: &[Entry]) {
+    let links = Links::new(entries);
+    if links.targets.len() == 1 {
         return;
     }
+    let mut budget = MAX_STEPS;
     for entry in entries {
         let own = parts(&entry.name);
         // Does the path pass through a link on its way?
-        for i in 1..own.len() {
-            let prefix = own[..i].join("/").to_lowercase();
-            if map.contains_key(&prefix) {
+        let mut node = Some(Links::ROOT);
+        for (i, part) in own.iter().enumerate().take(own.len().saturating_sub(1)) {
+            node = links.child(node, part);
+            if node.is_none() {
+                break;
+            }
+            if links.target(node).is_some() {
                 out.push(Finding::new(
                     Level::Unsafe,
                     Some(&entry.name),
                     format!(
                         "would be written through the link {}",
-                        quote(&own[..i].join("/"))
+                        quote(&own[..=i].join("/"))
                     ),
                 ));
                 break;
@@ -247,7 +297,7 @@ fn links(out: &mut Vec<Finding>, entries: &[Entry]) {
         }
         if let Kind::Link(target) = &entry.kind {
             let parent = &own[..own.len().saturating_sub(1)];
-            match resolve(&map, parent, target) {
+            match resolve(&links, parent, target, &mut budget) {
                 Ok(()) => out.push(Finding::new(
                     Level::LookFirst,
                     Some(&entry.name),
@@ -256,7 +306,15 @@ fn links(out: &mut Vec<Finding>, entries: &[Entry]) {
                         quote(target)
                     ),
                 )),
-                Err(why) => out.push(Finding::new(
+                Err(None) => {
+                    out.push(Finding::new(
+                        Level::CantTell,
+                        None,
+                        "there are too many links to follow them all",
+                    ));
+                    return;
+                }
+                Err(Some(why)) => out.push(Finding::new(
                     Level::Unsafe,
                     Some(&entry.name),
                     format!("is a link to {} that {why}", quote(target)),
@@ -267,38 +325,49 @@ fn links(out: &mut Vec<Finding>, entries: &[Entry]) {
 }
 
 /// Follows a link target from its folder, through other links, inside an imaginary root.
-fn resolve(map: &HashMap<String, &str>, parent: &[&str], target: &str) -> Result<(), &'static str> {
+/// `Err(None)` means the step budget ran out.
+fn resolve(
+    links: &Links,
+    parent: &[&str],
+    target: &str,
+    budget: &mut usize,
+) -> Result<(), Option<&'static str>> {
     if target.is_empty() || target.contains('\0') {
-        return Err("is not a usable path");
+        return Err(Some("is not a usable path"));
     }
     if is_absolute(target) || target.contains(':') {
-        return Err("leads outside the folder");
+        return Err(Some("leads outside the folder"));
     }
-    let mut at: Vec<String> = parent.iter().map(|p| (*p).to_owned()).collect();
-    let mut todo: Vec<String> = parts(target)
-        .iter()
-        .rev()
-        .map(|p| (*p).to_owned())
-        .collect();
+    // The path so far, as tree nodes; None once it is off every link's path.
+    let mut at: Vec<Option<usize>> = Vec::new();
+    let mut node = Some(Links::ROOT);
+    for part in parent {
+        node = links.child(node, part);
+        at.push(node);
+    }
+    let mut todo: Vec<&str> = parts(target).into_iter().rev().collect();
     let mut hops = 0;
     while let Some(part) = todo.pop() {
+        *budget = budget.checked_sub(1).ok_or(None)?;
         if part == ".." {
             if at.pop().is_none() {
-                return Err("leads outside the folder");
+                return Err(Some("leads outside the folder"));
             }
             continue;
         }
-        at.push(part);
-        if let Some(next) = map.get(&at.join("/").to_lowercase()) {
+        let here = at.last().copied().unwrap_or(Some(Links::ROOT));
+        let next = links.child(here, part);
+        if let Some(link) = links.target(next) {
             hops += 1;
             if hops > MAX_HOPS {
-                return Err("goes round in a loop");
+                return Err(Some("goes round in a loop"));
             }
-            if next.is_empty() || is_absolute(next) || next.contains(':') {
-                return Err("leads outside the folder through another link");
+            if link.is_empty() || is_absolute(link) || link.contains(':') {
+                return Err(Some("leads outside the folder through another link"));
             }
-            at.pop();
-            todo.extend(parts(next).iter().rev().map(|p| (*p).to_owned()));
+            todo.extend(parts(link).into_iter().rev());
+        } else {
+            at.push(next);
         }
     }
     Ok(())
@@ -448,6 +517,19 @@ mod tests {
             worst(&[link("x", "y"), link("y", "x")]),
             Some(Level::Unsafe)
         );
+    }
+
+    #[test]
+    fn deep_paths_stay_fast() {
+        let deep = "a/".repeat(30_000);
+        let start = std::time::Instant::now();
+        let mut entries = vec![link(&format!("{deep}l"), &"../".repeat(2_000))];
+        for i in 0..200 {
+            entries.push(file(&format!("{deep}{i}")));
+            entries.push(link(&format!("x{i}"), &"b/".repeat(2_000)));
+        }
+        findings(&entries);
+        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
     }
 
     #[test]

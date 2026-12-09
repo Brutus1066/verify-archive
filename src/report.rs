@@ -95,8 +95,21 @@ fn summary(check: &Check) -> String {
         parts.push(plural(links, "link"));
     }
     let unpacked: u64 = check.entries.iter().filter_map(|e| e.size).sum();
+    let unmeasured = check.entries.iter().filter(|e| e.size.is_none()).count();
+    let rest = if unmeasured > 0 {
+        format!(
+            " {} not measured.",
+            if unmeasured == 1 {
+                "1 entry was".to_owned()
+            } else {
+                format!("{unmeasured} entries were")
+            }
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "{}; {} unpacked from {}.",
+        "{}; {} unpacked from {}.{rest}",
         parts.join(", "),
         bytes(unpacked),
         bytes(check.file_size)

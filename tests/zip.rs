@@ -498,3 +498,17 @@ fn many_overlapping_entries_hit_the_limit() {
     assert_eq!(check.answer, Answer::UnsafeToUnpack);
     assert!(check.findings.iter().any(|f| f.level == Level::CantTell));
 }
+
+#[test]
+fn fake_signatures_everywhere_stay_fast() {
+    // 20 MB of "PK\x03\x04" that never makes a believable header, before a real zip.
+    let mut bytes = b"PK\x03\x04".repeat(5 << 20);
+    let offset = bytes.len();
+    bytes.extend_from_slice(&zip(&plain()));
+    let start = std::time::Instant::now();
+    let check = run(&bytes);
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    // The zip's offsets leave out the 20 MB in front, which is noticed and allowed.
+    assert_eq!(check.answer, Answer::LookFirst, "{:#?}", check.findings);
+    assert!(offset > 0);
+}
