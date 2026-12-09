@@ -529,7 +529,9 @@ mod tests {
             entries.push(link(&format!("x{i}"), &"b/".repeat(2_000)));
         }
         findings(&entries);
-        assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
+        // The old way took hours here; debug builds are about 20 times slower than release.
+        let limit = if cfg!(debug_assertions) { 60 } else { 5 };
+        assert!(start.elapsed().as_secs() < limit, "{:?}", start.elapsed());
     }
 
     #[test]
