@@ -746,7 +746,7 @@ impl<R: Read + Seek> Zip<R> {
         if !self.stopped {
             self.stopped = true;
             self.limit(format!(
-                "stopped after {} minutes, the most allowed",
+                "stopped after {} minutes, the most allowed (see --max-time)",
                 self.limits.max_seconds / 60
             ));
         }

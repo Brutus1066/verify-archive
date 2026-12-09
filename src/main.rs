@@ -30,6 +30,9 @@ struct Cli {
     /// Most bytes to unpack in memory while checking, like 500M or 16G.
     #[arg(long, value_name = "SIZE", default_value = "16G", value_parser = parse_size)]
     max_size: u64,
+    /// Most minutes to spend checking.
+    #[arg(long, value_name = "MINUTES", default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=10_000))]
+    max_time: u64,
     /// Also list every entry.
     #[arg(long)]
     list: bool,
@@ -64,6 +67,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let limits = Limits {
         max_size: cli.max_size,
+        max_seconds: cli.max_time * 60,
         ..Limits::default()
     };
     let shown = cli.file.display().to_string();
