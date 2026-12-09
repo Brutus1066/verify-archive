@@ -50,7 +50,15 @@ fn is_absolute(name: &str) -> bool {
 fn path(out: &mut Vec<Finding>, entry: &Entry, name: &str) {
     let mut add = |level, text: &str| out.push(Finding::new(level, Some(&entry.name), text));
     if parts(name).is_empty() {
-        add(Level::Unsafe, "has no usable name");
+        // A folder entry for the top folder itself ("/" or "./") writes nothing.
+        if matches!(entry.kind, Kind::Folder) && !name.contains('\0') {
+            add(
+                Level::LookFirst,
+                "is a folder entry without a name; it will be skipped",
+            );
+        } else {
+            add(Level::Unsafe, "has no usable name");
+        }
         return;
     }
     if name.contains('\0') {
@@ -167,7 +175,8 @@ fn kind(out: &mut Vec<Finding>, entry: &Entry) {
             "is a device, pipe or socket, not a file (it will not be unpacked)",
         ));
     }
-    if entry.mode.is_some_and(|m| m & 0o6000 != 0) && !matches!(entry.kind, Kind::Link(_)) {
+    // Only files: on folders, setgid just passes the group on to new files.
+    if entry.mode.is_some_and(|m| m & 0o6000 != 0) && matches!(entry.kind, Kind::File) {
         out.push(Finding::new(
             Level::LookFirst,
             Some(&entry.name),
@@ -439,6 +448,25 @@ mod tests {
             worst(&[link("x", "y"), link("y", "x")]),
             Some(Level::Unsafe)
         );
+    }
+
+    #[test]
+    fn top_folder_entry() {
+        let mut d = file("/");
+        d.kind = Kind::Folder;
+        assert_eq!(worst(&[d]), Some(Level::LookFirst));
+        assert_eq!(worst(&[file("/")]), Some(Level::Unsafe));
+    }
+
+    #[test]
+    fn setuid_files_but_not_setgid_folders() {
+        let mut f = file("run");
+        f.mode = Some(0o104755);
+        assert_eq!(worst(&[f]), Some(Level::LookFirst));
+        let mut d = file("shared/");
+        d.kind = Kind::Folder;
+        d.mode = Some(0o42775);
+        assert_eq!(worst(&[d]), None);
     }
 
     #[test]

@@ -498,4 +498,3 @@ fn many_overlapping_entries_hit_the_limit() {
     assert_eq!(check.answer, Answer::UnsafeToUnpack);
     assert!(check.findings.iter().any(|f| f.level == Level::CantTell));
 }
-
