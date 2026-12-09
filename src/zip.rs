@@ -678,7 +678,7 @@ impl<R: Read + Seek> Zip<R> {
         let (local, index) = self.signatures(start, end)?;
         let whose = match place {
             Place::Before => "the data before the zip".to_owned(),
-            Place::Between => format!("the {size} between entries at byte {start}"),
+            Place::Between => "the gap between entries".to_owned(),
             Place::After => "the data after the zip".to_owned(),
         };
         if let Some(at) = local {
@@ -700,7 +700,9 @@ impl<R: Read + Seek> Zip<R> {
                 Place::Before => format!(
                     "{size} of other data come before the zip (normal for a self-extracting program)"
                 ),
-                Place::Between => format!("{whose} belong to no file; no tool shows them"),
+                Place::Between => format!(
+                    "{size} between entries at byte {start} belong to no file; no tool shows them"
+                ),
                 Place::After => format!("{size} of other data come after the zip"),
             };
             self.add(Level::LookFirst, None, text);
