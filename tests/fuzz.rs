@@ -5,7 +5,7 @@
 
 use std::io::Cursor;
 use std::time::{Duration, Instant};
-use verify_archive::entry::Nowhere;
+use verify_archive::entry::{Kind, Nowhere};
 use verify_archive::finding::Answer;
 use verify_archive::{Limits, check_reader};
 
@@ -146,7 +146,21 @@ fn random_changes() {
             && found.answer == Answer::NothingWrongFound
             && !seeds.contains(&bytes)
         {
-            let list: String = found.entries.iter().map(|e| format!("{:?} {:?} {}\n", e.kind, e.size, e.name.escape_debug())).collect();
+            let list: String = found
+                .entries
+                .iter()
+                .map(|e| {
+                    let kind = match e.kind {
+                        Kind::File => "File",
+                        Kind::Folder => "Folder",
+                        Kind::Link(_) => "Link",
+                        Kind::HardLink(_) => "HardLink",
+                        Kind::Special => "Special",
+                    };
+                    let name: String = e.name.bytes().map(|b| format!("{b:02x}")).collect();
+                    format!("{kind} {} {name}\n", e.size.unwrap_or(0))
+                })
+                .collect();
             std::fs::write(dir.join(format!("{round}.bin")), &bytes).unwrap();
             std::fs::write(dir.join(format!("{round}.txt")), list).unwrap();
         }

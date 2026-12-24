@@ -6,7 +6,7 @@ names, kinds and sizes. Run from the project folder:
     FUZZ_KEEP=<empty folder> FUZZ_ROUNDS=300000 cargo test --release --test fuzz
     python tests/compare.py <that folder> [tar, bsdtar ...]
 """
-import collections, io, os, re, subprocess, sys, tarfile, zipfile
+import collections, io, os, subprocess, sys, tarfile, zipfile
 from concurrent.futures import ThreadPoolExecutor
 
 folder, programs = sys.argv[1], sys.argv[2:]
@@ -14,15 +14,10 @@ folder, programs = sys.argv[1], sys.argv[2:]
 
 def ours(path):
     out = []
-    for line in open(path, encoding="utf8").read().split("\n")[:-1]:
-        kind, size, name = re.fullmatch(r"(File|Folder|Special|Link\(.*?\)|HardLink\(.*?\)) (None|Some\(\d+\)) (.*)", line).groups()
-        out.append((kind.split("(")[0], int(re.sub(r"\D", "", size) or 0), name.rstrip("/")))
+    for line in open(path, encoding="ascii"):
+        kind, size, name = line.rstrip("\n").split(" ")
+        out.append((kind, int(size), bytes.fromhex(name).decode("utf8").rstrip("/")))
     return out
-
-
-def escape(name):
-    """As Rust writes it, for the letters the seeds have."""
-    return name.replace("\\", "\\\\").replace("'", "\\'").replace('"', '\\"')
 
 
 def python(data):
@@ -34,14 +29,14 @@ def python(data):
             for i in z.infolist():
                 link = i.external_attr >> 16 & 0o170000 == 0o120000
                 kind = "Link" if link else "Folder" if i.is_dir() else "File"
-                out.append((kind, i.file_size, escape(i.filename).rstrip("/")))
+                out.append((kind, i.file_size, i.filename.rstrip("/")))
             return out
     kinds = {tarfile.DIRTYPE: "Folder", tarfile.SYMTYPE: "Link", tarfile.LNKTYPE: "HardLink"}
     with tarfile.open(fileobj=io.BytesIO(data)) as t:
         out = []
         for m in t.getmembers():
             kind = "File" if m.type in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.CONTTYPE) else kinds.get(m.type, "Special")
-            out.append((kind, m.size if kind == "File" else 0, escape(m.name).rstrip("/")))
+            out.append((kind, m.size if kind == "File" else 0, m.name.rstrip("/")))
         return out
 
 

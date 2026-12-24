@@ -59,7 +59,7 @@ It never answers "safe", because it does not look for malware.
 | Links | Links that lead outside, also through other links or only on one system. Files written through a link, or in the place of one. |
 | Hidden files | Files the index of a zip does not list, a second index, files behind the end of a tar, a tar that is also a zip |
 | Two answers to one question | Two names, sizes, checksums or methods for one file. That covers the tar flaws CVE-2025-62518 and CVE-2026-33055. |
-| Broken numbers | A tar header that makes some programs stop there without a word |
+| Broken numbers | A tar header that makes some programs skip a file, or stop there without a word |
 | Bomb tricks | Overlapping files, files that unpack to more than they say, data after the compressed data |
 
 Links count as the same name when Windows or macOS would see one: `Dir` and `dir`, `straße` and `STRASSE`, `é` written in two ways, `dir.` and `dir`.
@@ -78,7 +78,7 @@ Names that appear twice or differ only in case. Names Windows reserves (`CON`, `
 
 ## How it was tested
 
-- Random changes to small real archives, 600,000 of them. Where verify-archive had no doubt, Python showed the same files, kinds and sizes. [`tests/compare.py`](tests/compare.py) does this again with other changes whenever the code changes, and asks GNU tar and bsdtar as well.
+- Random changes to small real archives, 750,000 of them. Where verify-archive had no doubt, Python showed the same files, kinds and sizes, and bsdtar (the tar of Windows and macOS) as many of them. [`tests/compare.py`](tests/compare.py) does this again with other changes whenever the code changes, and asks GNU tar as well.
 - 4,171 archives and compressed files found on one computer: Rust, npm, Java and .NET packages, editor extensions and downloads. 19 were not clean, and for a reason: absolute paths, a file that is there twice, Python's own broken test files.
 - Two tars of system folders with 10,872 files, unpacked here and by GNU tar: same contents, rights, dates and links.
 - One archive by hand for each trick that is published in [My ZIP isn't your ZIP](https://www.usenix.org/conference/usenixsecurity25/presentation/you) and can be seen in the file, and for the tar flaws in the advisories of Rust's and Node's tar.

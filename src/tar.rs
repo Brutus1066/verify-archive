@@ -61,12 +61,18 @@ fn number(field: &[u8]) -> Option<u64> {
 }
 
 /// Whether every number in a header is written the way all tools read. Python takes a header with
-/// a broken date or owner for the end of the tar, and says nothing.
+/// a broken date or owner for the end of the tar, and says nothing. bsdtar, the tar of macOS and
+/// Windows, leaves out a file with an odd letter behind its sum.
 fn has_clean_numbers(block: &Block) -> bool {
+    if !block[148..156].iter().all(|b| matches!(b, 0 | b' ' | b'0'..=b'7')) {
+        return false;
+    }
     [100..108, 108..116, 116..124, 124..136, 136..148, 329..337, 337..345].into_iter().all(|field| {
         let field = &block[field];
-        let digits = text(field).trim_ascii();
-        matches!(field[0], 0x80 | 0xff) || digits.iter().all(|b| (b'0'..=b'7').contains(b))
+        // Spaces, digits, and then nothing but spaces and zero bytes.
+        let digits = field.trim_ascii_start();
+        let end = digits.iter().position(|b| !(b'0'..=b'7').contains(b)).unwrap_or(digits.len());
+        matches!(field[0], 0x80 | 0xff) || digits[end..].iter().all(|b| matches!(b, 0 | b' '))
     })
 }
 
@@ -214,9 +220,7 @@ impl<R: Read> Tar<'_, R> {
                 self.add(
                     Level::Unsafe,
                     None,
-                    format!(
-                        "the header at byte {start} of the tar has a broken number; some tools stop there and do not show what follows"
-                    ),
+                    format!("the header at byte {start} of the tar has a broken number; some tools skip that file, or all that follow"),
                 );
             }
             match block[156] {
@@ -491,7 +495,10 @@ mod tests {
         assert!(has_clean_numbers(&block));
         block[108..116].copy_from_slice(b"  1750 \0");
         assert!(has_clean_numbers(&block));
-        for bad in [b"00:0000\0", b"0000 12\0", b"\x810000000"[..8].try_into().unwrap()] {
+        block[148..156].copy_from_slice(b"010326\0$");
+        assert!(!has_clean_numbers(&block));
+        block[155] = b' ';
+        for bad in [b"00:0000\0", b"0000 12\0", b"0000\x0012\0", b"\x810000000"[..8].try_into().unwrap()] {
             block[329..337].copy_from_slice(bad);
             assert!(!has_clean_numbers(&block), "{bad:?}");
         }
