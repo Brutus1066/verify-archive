@@ -50,5 +50,5 @@ tar --zstd -cf gnu.tar.zst tree && check gnu.tar.zst
 bsdtar -czf bsdtar.tgz tree && check bsdtar.tgz
 busybox tar -czf busybox.tar.gz tree && check busybox.tar.gz
 python3 -m tarfile -c python.tar.gz tree && check python.tar.gz
-7z a -bso0 7zip.tar tree && check 7zip.tar
+7z a -bso0 -snl 7zip.tar tree && check 7zip.tar
 echo "$checked archives, no alarm, same files"
