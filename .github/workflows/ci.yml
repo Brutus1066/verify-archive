@@ -12,18 +12,48 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup component add clippy rustfmt
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - run: cargo test --all-features --locked
 
+  # Archives made by other programs must raise no alarm, and randomly changed archives that
+  # raise none must look the same to other programs.
+  other-programs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update -q && sudo apt-get install -qy libarchive-tools zip 7zip zstd busybox default-jdk-headless
+      - run: cargo build --release --locked
+      - run: bash tests/other-programs.sh target/release/verify-archive
+      - run: |
+          mkdir "$RUNNER_TEMP/kept"
+          FUZZ_KEEP="$RUNNER_TEMP/kept" FUZZ_ROUNDS=300000 FUZZ_SEED=$GITHUB_RUN_NUMBER cargo test --release --locked --test fuzz
+          python3 tests/compare.py "$RUNNER_TEMP/kept" tar bsdtar
+
   oldest-rust:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - run: rustup toolchain install 1.89 --profile minimal
       - run: cargo +1.89 check --all-targets --locked
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo install cargo-audit --locked
+      # Fails on vulnerabilities; "unmaintained" notices are printed as warnings.
+      - run: cargo audit

@@ -2,62 +2,72 @@
 
 use crate::entry::{Entry, Kind};
 use crate::finding::{Finding, Level};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use unicode_normalization::{UnicodeNormalization, is_nfd};
 
-/// Links followed in a row before giving up.
-const MAX_HOPS: usize = 40;
+/// Links followed in a row before giving up. Windows stops after 63, the others earlier.
+const MAX_HOPS: usize = 64;
 
-pub fn findings(entries: &[Entry]) -> Vec<Finding> {
+/// What separates the parts of a path. A backslash is one on Windows, and in zips made by some
+/// Windows programs; elsewhere it is an ordinary letter.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Split {
+    Both,
+    Slash,
+}
+
+/// `is_tar` because a tar comes from systems where a colon is an ordinary letter.
+pub fn findings(entries: &[Entry], is_tar: bool) -> Vec<Finding> {
     let mut out = Vec::new();
     for entry in entries {
-        path(&mut out, entry, &entry.name);
+        path(&mut out, entry, &entry.name, is_tar);
         if let Some(other) = &entry.other_name {
             if other != &entry.name {
-                path(&mut out, entry, other);
+                path(&mut out, entry, other, is_tar);
             }
             if entry.name.is_ascii() && other != &entry.name {
                 out.push(Finding::new(
                     Level::Unsafe,
                     Some(&entry.name),
-                    format!(
-                        "has a second name, {}, which some tools use instead",
-                        quote(other)
-                    ),
+                    format!("has a second name, {}, which some tools use instead", quote(other)),
                 ));
             }
         }
         kind(&mut out, entry);
     }
     same_names(&mut out, entries);
-    links(&mut out, entries);
+    all_links(&mut out, entries);
     archives(&mut out, entries);
     out
 }
 
 /// Path components, split on both separators. Empty and `.` parts are dropped.
 pub fn parts(name: &str) -> Vec<&str> {
-    name.split(['/', '\\'])
-        .filter(|p| !p.is_empty() && *p != ".")
-        .collect()
+    split(name, Split::Both)
+}
+
+pub fn split(name: &str, how: Split) -> Vec<&str> {
+    name.split(|c| c == '/' || (c == '\\' && how == Split::Both)).filter(|p| !p.is_empty() && *p != ".").collect()
+}
+
+/// Whether unpacking this name without care would write outside the folder.
+pub fn escapes(name: &str) -> bool {
+    is_absolute(name) || parts(name).contains(&"..")
 }
 
 fn is_absolute(name: &str) -> bool {
     let bytes = name.as_bytes();
-    name.starts_with(['/', '\\'])
-        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    name.starts_with(['/', '\\']) || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
 }
 
-fn path(out: &mut Vec<Finding>, entry: &Entry, name: &str) {
+fn path(out: &mut Vec<Finding>, entry: &Entry, name: &str, is_tar: bool) {
     let mut add = |level, text: &str| out.push(Finding::new(level, Some(&entry.name), text));
     if parts(name).is_empty() {
-        // A folder entry for the top folder itself ("/" or "./") writes nothing.
-        if matches!(entry.kind, Kind::Folder) && !name.contains('\0') {
-            add(
-                Level::LookFirst,
-                "is a folder entry without a name; it will be skipped",
-            );
-        } else {
+        // An entry for the top folder itself writes nothing: "./" in most tars, "/" in some zips.
+        if !matches!(entry.kind, Kind::Folder) || name.contains('\0') {
             add(Level::Unsafe, "has no usable name");
+        } else if !name.starts_with('.') {
+            add(Level::LookFirst, "is a folder entry without a name; it will be skipped");
         }
         return;
     }
@@ -65,21 +75,14 @@ fn path(out: &mut Vec<Finding>, entry: &Entry, name: &str) {
         add(Level::Unsafe, "has a NUL character in its name");
     }
     if is_absolute(name) {
-        add(
-            Level::Unsafe,
-            "has an absolute path, so it would be written outside the folder",
-        );
+        add(Level::Unsafe, "has an absolute path, so it would be written outside the folder");
+    } else if name.contains(':') && is_tar {
+        add(Level::LookFirst, "has a colon in its name, which Windows does not allow");
     } else if name.contains(':') {
-        add(
-            Level::Unsafe,
-            "has a colon in its name: on Windows that writes a hidden stream or to another drive",
-        );
+        add(Level::Unsafe, "has a colon in its name: on Windows that writes a hidden stream or to another drive");
     }
     if parts(name).contains(&"..") {
-        add(
-            Level::Unsafe,
-            "has `..` in its path, so it would be written outside the folder",
-        );
+        add(Level::Unsafe, "has `..` in its path, so it would be written outside the folder");
     }
     let mut reserved = false;
     let mut trailing = false;
@@ -90,52 +93,32 @@ fn path(out: &mut Vec<Finding>, entry: &Entry, name: &str) {
         invalid |= part.contains(['<', '>', '"', '|', '?', '*']);
     }
     if reserved {
-        add(
-            Level::LookFirst,
-            "uses a name Windows reserves for devices (like CON or NUL)",
-        );
+        add(Level::LookFirst, "uses a name Windows reserves for devices (like CON or NUL)");
     }
     if trailing {
-        add(
-            Level::LookFirst,
-            "has a name ending in a dot or space, which Windows drops",
-        );
+        add(Level::LookFirst, "has a name ending in a dot or space, which Windows drops");
     }
     if invalid {
-        add(
-            Level::LookFirst,
-            "has a character Windows does not allow in names (< > \" | ? *)",
-        );
+        add(Level::LookFirst, "has a character Windows does not allow in names (< > \" | ? *)");
     }
     if name.chars().any(is_hidden_char) {
-        add(
-            Level::LookFirst,
-            "has an invisible or direction-changing character in its name",
-        );
+        add(Level::LookFirst, "has an invisible or direction-changing character in its name");
     }
     if !matches!(entry.kind, Kind::Folder)
         && let Some(last) = parts(name).last()
         && is_double_extension(last)
     {
-        add(
-            Level::LookFirst,
-            "looks like a document but is a program (double extension)",
-        );
+        add(Level::LookFirst, "looks like a document but is a program (double extension)");
     }
 }
 
-fn is_reserved(part: &str) -> bool {
+pub fn is_reserved(part: &str) -> bool {
     let stem = part.split('.').next().unwrap_or("").trim_end_matches(' ');
     let upper = stem.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || ((upper.starts_with("COM") || upper.starts_with("LPT"))
-        && stem.chars().count() == 4
-        && stem
-            .chars()
-            .last()
-            .is_some_and(|c| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³')))
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+            && stem.chars().count() == 4
+            && stem.chars().last().is_some_and(|c| c.is_ascii_digit() || matches!(c, '¹' | '²' | '³')))
 }
 
 pub fn is_hidden_char(c: char) -> bool {
@@ -145,13 +128,11 @@ pub fn is_hidden_char(c: char) -> bool {
 }
 
 fn is_double_extension(last: &str) -> bool {
-    const PROGRAMS: &[&str] = &[
-        "exe", "scr", "com", "bat", "cmd", "pif", "vbs", "vbe", "js", "jse", "wsf", "hta", "msi",
-        "lnk", "ps1", "cpl", "jar",
-    ];
+    const PROGRAMS: &[&str] =
+        &["exe", "scr", "com", "bat", "cmd", "pif", "vbs", "vbe", "js", "jse", "wsf", "hta", "msi", "lnk", "ps1", "cpl", "jar"];
     const DOCUMENTS: &[&str] = &[
-        "jpg", "jpeg", "png", "gif", "bmp", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
-        "txt", "rtf", "mp3", "mp4", "avi", "mkv", "mov", "wav", "zip", "rar", "7z",
+        "jpg", "jpeg", "png", "gif", "bmp", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "rtf", "mp3", "mp4", "avi", "mkv",
+        "mov", "wav", "zip", "rar", "7z",
     ];
     let lower = last.to_lowercase();
     let mut pieces = lower.rsplit('.');
@@ -169,85 +150,98 @@ fn is_double_extension(last: &str) -> bool {
 
 fn kind(out: &mut Vec<Finding>, entry: &Entry) {
     if matches!(entry.kind, Kind::Special) {
-        out.push(Finding::new(
-            Level::LookFirst,
-            Some(&entry.name),
-            "is a device, pipe or socket, not a file (it will not be unpacked)",
-        ));
+        out.push(Finding::new(Level::LookFirst, Some(&entry.name), "is a device, pipe or socket, not a file"));
     }
     // Only files: on folders, setgid just passes the group on to new files.
     if entry.mode.is_some_and(|m| m & 0o6000 != 0) && matches!(entry.kind, Kind::File) {
-        out.push(Finding::new(
-            Level::LookFirst,
-            Some(&entry.name),
-            "is marked to run as its owner (setuid or setgid)",
-        ));
+        out.push(Finding::new(Level::LookFirst, Some(&entry.name), "is marked to run as its owner (setuid or setgid)"));
     }
 }
 
-/// The key two names share when a case-insensitive file system would treat them as one.
-fn fold(name: &str) -> String {
-    parts(name).join("/").to_lowercase()
+/// One part of a path as a file system sees it that ignores case: macOS also ignores how an
+/// accent is written and takes "ß" for "ss", and Windows drops dots and spaces at the end.
+fn fold(part: &str) -> String {
+    let trimmed = part.trim_end_matches(['.', ' ']);
+    let part = if trimmed.is_empty() { part } else { trimmed };
+    if part.is_ascii() {
+        return part.to_ascii_lowercase();
+    }
+    let lower = part.nfd().collect::<String>().to_uppercase().to_lowercase();
+    if is_nfd(&lower) { lower } else { lower.nfd().collect() }
 }
 
 fn same_names(out: &mut Vec<Finding>, entries: &[Entry]) {
-    let mut seen: HashMap<String, &str> = HashMap::new();
+    let mut seen: HashMap<String, &Entry> = HashMap::new();
     for entry in entries {
-        let key = fold(&entry.name);
+        let key = parts(&entry.name).into_iter().map(fold).collect::<Vec<_>>().join("/");
         if key.is_empty() {
             continue;
         }
-        match seen.get(key.as_str()) {
-            None => {
-                seen.insert(key, &entry.name);
-            }
-            Some(first) if parts(first) == parts(&entry.name) => out.push(Finding::new(
-                Level::LookFirst,
-                Some(&entry.name),
-                "appears more than once; tools differ in which copy they keep",
-            )),
-            Some(first) => out.push(Finding::new(
-                Level::LookFirst,
-                Some(&entry.name),
-                format!(
-                    "differs from {} only in upper and lower case; on Windows and macOS one replaces the other",
-                    quote(first)
-                ),
-            )),
-        }
+        let Some(first) = seen.get(key.as_str()) else {
+            seen.insert(key, entry);
+            continue;
+        };
+        let is_folder = |e: &Entry| matches!(e.kind, Kind::Folder);
+        let is_same_name = parts(&first.name) == parts(&entry.name);
+        let is_link = |e: &Entry| matches!(e.kind, Kind::Link(_));
+        let text = if is_same_name && (is_link(first) || is_link(entry)) && first.kind != entry.kind {
+            // The second one is written to wherever the first one leads.
+            out.push(Finding::new(Level::Unsafe, Some(&entry.name), "has the same name as another entry, and one of the two is a link"));
+            continue;
+        } else if is_folder(first) && is_folder(entry) && is_same_name {
+            // Making a folder twice changes nothing.
+            continue;
+        } else if is_same_name {
+            "appears more than once; tools differ in which copy they keep".to_owned()
+        } else {
+            format!("is the same name as {} on Windows or macOS; there one replaces the other", quote(&first.name))
+        };
+        out.push(Finding::new(Level::LookFirst, Some(&entry.name), text));
     }
 }
 
-/// Link paths as a tree of lower-case parts, so every step costs one lookup however
-/// deep the path is.
+/// Link paths as a tree of folded parts, so every step costs one lookup however deep the
+/// path is.
 struct Links<'a> {
     children: HashMap<(usize, String), usize>,
     /// The target, for nodes that are links.
     targets: Vec<Option<&'a str>>,
+    split: Split,
+    case: Case,
+    /// Two links share one place, so only one of them was followed.
+    has_clash: bool,
+}
+
+/// Windows and macOS take "A" and "a" for one name, Linux does not.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Case {
+    Ignored,
+    Exact,
+}
+
+impl Case {
+    fn key(self, part: &str) -> String {
+        if self == Self::Exact { part.to_owned() } else { fold(part) }
+    }
 }
 
 impl<'a> Links<'a> {
     const ROOT: usize = 0;
 
-    fn new(entries: &'a [Entry]) -> Self {
-        let mut links = Self {
-            children: HashMap::new(),
-            targets: vec![None],
-        };
+    fn new(entries: &'a [Entry], how: Split, case: Case) -> Self {
+        let mut links = Self { children: HashMap::new(), targets: vec![None], split: how, case, has_clash: false };
         for entry in entries {
             if let Kind::Link(target) = &entry.kind {
                 let mut node = Self::ROOT;
-                for part in parts(&entry.name) {
+                for part in split(&entry.name, how) {
                     let next = links.targets.len();
-                    node = *links
-                        .children
-                        .entry((node, part.to_lowercase()))
-                        .or_insert(next);
+                    node = *links.children.entry((node, case.key(part))).or_insert(next);
                     if node == next {
                         links.targets.push(None);
                     }
                 }
                 if node != Self::ROOT {
+                    links.has_clash |= links.targets[node].is_some();
                     links.targets[node] = Some(target);
                 }
             }
@@ -257,86 +251,127 @@ impl<'a> Links<'a> {
 
     /// The node for a part below `node`, if any link lies there or deeper.
     fn child(&self, node: Option<usize>, part: &str) -> Option<usize> {
-        self.children.get(&(node?, part.to_lowercase())).copied()
+        self.children.get(&(node?, self.case.key(part))).copied()
     }
 
     fn target(&self, node: Option<usize>) -> Option<&'a str> {
         self.targets[node?]
     }
+
+    /// The first link on the way along these parts, as a path.
+    fn on_the_way(&self, path: &[&str]) -> Option<String> {
+        let mut node = Some(Self::ROOT);
+        for (i, part) in path.iter().enumerate() {
+            node = self.child(node, part);
+            node?;
+            if self.target(node).is_some() {
+                return Some(path[..=i].join("/"));
+            }
+        }
+        None
+    }
 }
 
-/// Steps all link-following may take, so a zip full of deep links cannot stall the check.
+/// Steps all link-following may take, so an archive full of deep links cannot stall the check.
 const MAX_STEPS: usize = 50_000_000;
 
-fn links(out: &mut Vec<Finding>, entries: &[Entry]) {
-    let links = Links::new(entries);
-    if links.targets.len() == 1 {
-        return;
+fn all_links(out: &mut Vec<Finding>, entries: &[Entry]) {
+    let backslash = |e: &Entry| {
+        let target = match &e.kind {
+            Kind::Link(t) | Kind::HardLink(t) => t.contains('\\'),
+            _ => false,
+        };
+        target || e.name.contains('\\')
+    };
+    let before = out.len();
+    let first = Links::new(entries, Split::Both, Case::Ignored);
+    links(out, entries, &first);
+    // Read the same links again as other systems do. "a\\b/../.." leads outside only where a
+    // backslash is an ordinary letter, and "A" can hide "a" only where they are one name.
+    let mut others = Vec::new();
+    if first.has_clash {
+        others.push((Split::Both, Case::Exact));
     }
+    if entries.iter().any(backslash) {
+        others.extend([(Split::Slash, Case::Ignored), (Split::Slash, Case::Exact)]);
+    }
+    for (how, case) in others {
+        let known: HashSet<Option<String>> = out[before..].iter().filter(|f| f.level == Level::Unsafe).map(|f| f.entry.clone()).collect();
+        let mut more = Vec::new();
+        links(&mut more, entries, &Links::new(entries, how, case));
+        out.extend(more.into_iter().filter(|f| f.level == Level::Unsafe && !known.contains(&f.entry)));
+    }
+}
+
+fn links(out: &mut Vec<Finding>, entries: &[Entry], links: &Links) {
+    let how = links.split;
     let mut budget = MAX_STEPS;
+    let mut inside: Vec<(&str, &str)> = Vec::new();
+    let mut files: HashSet<Vec<&str>> = HashSet::new();
+    let has_hard_links = entries.iter().any(|e| matches!(e.kind, Kind::HardLink(_)));
     for entry in entries {
-        let own = parts(&entry.name);
-        // Does the path pass through a link on its way?
-        let mut node = Some(Links::ROOT);
-        for (i, part) in own.iter().enumerate().take(own.len().saturating_sub(1)) {
-            node = links.child(node, part);
-            if node.is_none() {
-                break;
-            }
-            if links.target(node).is_some() {
-                out.push(Finding::new(
-                    Level::Unsafe,
-                    Some(&entry.name),
-                    format!(
-                        "would be written through the link {}",
-                        quote(&own[..=i].join("/"))
-                    ),
-                ));
-                break;
-            }
+        let own = split(&entry.name, how);
+        let parent = &own[..own.len().saturating_sub(1)];
+        let mut add = |level, text: String| out.push(Finding::new(level, Some(&entry.name), text));
+        if let Some(link) = links.on_the_way(parent) {
+            add(Level::Unsafe, format!("would be written through the link {}", quote(&link)));
         }
-        if let Kind::Link(target) = &entry.kind {
-            let parent = &own[..own.len().saturating_sub(1)];
-            match resolve(&links, parent, target, &mut budget) {
-                Ok(()) => out.push(Finding::new(
-                    Level::LookFirst,
-                    Some(&entry.name),
-                    format!(
-                        "is a link to {}, inside the folder (links are not unpacked)",
-                        quote(target)
-                    ),
-                )),
+        match &entry.kind {
+            Kind::Link(target) => match resolve(links, parent, target, &mut budget) {
+                Ok(true) => inside.push((&entry.name, target)),
+                Ok(false) => add(Level::LookFirst, format!("is a link to {} that goes round in a loop", quote(target))),
                 Err(None) => {
-                    out.push(Finding::new(
-                        Level::CantTell,
-                        None,
-                        "there are too many links to follow them all",
-                    ));
+                    out.push(Finding::new(Level::CantTell, None, "there are too many links to follow them all"));
                     return;
                 }
-                Err(Some(why)) => out.push(Finding::new(
-                    Level::Unsafe,
-                    Some(&entry.name),
-                    format!("is a link to {} that {why}", quote(target)),
-                )),
+                Err(Some(why)) => add(Level::Unsafe, format!("is a link to {} that {why}", quote(target))),
+            },
+            Kind::HardLink(target) => {
+                let to = split(target, how);
+                if to.is_empty() || target.contains('\0') {
+                    add(Level::Unsafe, format!("is a second name for {}, which is not a usable path", quote(target)));
+                } else if is_absolute(target) || to.contains(&"..") {
+                    add(Level::Unsafe, format!("is a second name for {}, a file outside the folder", quote(target)));
+                } else if let Some(link) = links.on_the_way(&to) {
+                    add(Level::Unsafe, format!("is a second name for {}, which leads through the link {}", quote(target), quote(&link)));
+                } else if files.contains(&to) {
+                    files.insert(own);
+                } else {
+                    add(Level::LookFirst, format!("is a second name for {}, which does not come before it in the archive", quote(target)));
+                }
             }
+            Kind::File if has_hard_links => {
+                files.insert(own);
+            }
+            _ => {}
         }
+    }
+    match inside[..] {
+        [] => {}
+        [(name, target)] => {
+            out.push(Finding::new(Level::Note, Some(name), format!("is a link to {}, inside the folder", quote(target))));
+        }
+        _ => out.push(Finding::new(Level::Note, None, format!("there are {} links; all of them stay inside the folder", inside.len()))),
     }
 }
 
 /// Follows a link target from its folder, through other links, inside an imaginary root.
-/// `Err(None)` means the step budget ran out.
-fn resolve(
-    links: &Links,
-    parent: &[&str],
-    target: &str,
-    budget: &mut usize,
-) -> Result<(), Option<&'static str>> {
+/// False when it goes round in a loop, which leads nowhere. `Err(None)` means the step budget ran out.
+fn resolve(links: &Links, parent: &[&str], target: &str, budget: &mut usize) -> Result<bool, Option<&'static str>> {
     if target.is_empty() || target.contains('\0') {
         return Err(Some("is not a usable path"));
     }
-    if is_absolute(target) || target.contains(':') {
+    if is_absolute(target) {
         return Err(Some("leads outside the folder"));
+    }
+    // Windows works out ".." before it follows any link, so that must stay inside as well.
+    let mut depth = parent.len();
+    for part in split(target, links.split) {
+        *budget = budget.checked_sub(1).ok_or(None)?;
+        depth = match part {
+            ".." => depth.checked_sub(1).ok_or(Some("leads outside the folder"))?,
+            _ => depth + 1,
+        };
     }
     // The path so far, as tree nodes; None once it is off every link's path.
     let mut at: Vec<Option<usize>> = Vec::new();
@@ -345,7 +380,7 @@ fn resolve(
         node = links.child(node, part);
         at.push(node);
     }
-    let mut todo: Vec<&str> = parts(target).into_iter().rev().collect();
+    let mut todo: Vec<&str> = split(target, links.split).into_iter().rev().collect();
     let mut hops = 0;
     while let Some(part) = todo.pop() {
         *budget = budget.checked_sub(1).ok_or(None)?;
@@ -360,33 +395,27 @@ fn resolve(
         if let Some(link) = links.target(next) {
             hops += 1;
             if hops > MAX_HOPS {
-                return Err(Some("goes round in a loop"));
+                return Ok(false);
             }
-            if link.is_empty() || is_absolute(link) || link.contains(':') {
+            if link.is_empty() || is_absolute(link) {
                 return Err(Some("leads outside the folder through another link"));
             }
-            todo.extend(parts(link).into_iter().rev());
+            todo.extend(split(link, links.split).into_iter().rev());
         } else {
             at.push(next);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn archives(out: &mut Vec<Finding>, entries: &[Entry]) {
     let count = entries.iter().filter(|e| e.is_archive).count();
     if count > 0 {
-        let first = entries
-            .iter()
-            .find(|e| e.is_archive)
-            .map(|e| e.name.as_str());
+        let first = entries.iter().find(|e| e.is_archive).map(|e| e.name.as_str());
         let text = if count == 1 {
             "is an archive itself; it was not opened".to_owned()
         } else {
-            format!(
-                "and {} more entries are archives themselves; they were not opened",
-                count - 1
-            )
+            format!("and {} more are archives themselves; they were not opened", count - 1)
         };
         out.push(Finding::new(Level::Note, first, text));
     }
@@ -416,6 +445,7 @@ mod tests {
             other_name: None,
             kind: Kind::File,
             mode: None,
+            modified: None,
             size: Some(1),
             packed: 1,
             is_archive: false,
@@ -423,14 +453,11 @@ mod tests {
     }
 
     fn link(name: &str, target: &str) -> Entry {
-        Entry {
-            kind: Kind::Link(target.into()),
-            ..file(name)
-        }
+        Entry { kind: Kind::Link(target.into()), ..file(name) }
     }
 
     fn worst(entries: &[Entry]) -> Option<Level> {
-        findings(entries).iter().map(|f| f.level).max()
+        findings(entries, false).iter().map(|f| f.level).max()
     }
 
     #[test]
@@ -478,45 +505,26 @@ mod tests {
         ] {
             assert_eq!(worst(&[file(name)]), Some(Level::LookFirst), "{name:?}");
         }
-        for name in [
-            "console.txt",
-            "com10",
-            "a.b.c",
-            "setup.exe",
-            "x.tar.gz",
-            "a..b",
-        ] {
+        for name in ["console.txt", "com10", "a.b.c", "setup.exe", "x.tar.gz", "a..b"] {
             assert_eq!(worst(&[file(name)]), None, "{name:?}");
         }
     }
 
     #[test]
     fn same_names_differ_only_in_case() {
-        assert_eq!(
-            worst(&[file("Readme.txt"), file("README.TXT")]),
-            Some(Level::LookFirst)
-        );
+        assert_eq!(worst(&[file("Readme.txt"), file("README.TXT")]), Some(Level::LookFirst));
         assert_eq!(worst(&[file("a/b"), file("a//b")]), Some(Level::LookFirst));
     }
 
     #[test]
     fn links_inside_and_outside() {
-        assert_eq!(
-            worst(&[link("a/l", "../b"), file("b")]),
-            Some(Level::LookFirst)
-        );
+        assert_eq!(worst(&[link("a/l", "../b"), file("b")]), Some(Level::Note));
         assert_eq!(worst(&[link("l", "../b")]), Some(Level::Unsafe));
         assert_eq!(worst(&[link("l", "/etc")]), Some(Level::Unsafe));
         assert_eq!(worst(&[link("l", "C:\\Windows")]), Some(Level::Unsafe));
         // Each link stays inside alone, but together they lead out.
-        assert_eq!(
-            worst(&[link("a/up", ".."), link("b", "a/up/a/up/..")]),
-            Some(Level::Unsafe)
-        );
-        assert_eq!(
-            worst(&[link("x", "y"), link("y", "x")]),
-            Some(Level::Unsafe)
-        );
+        assert_eq!(worst(&[link("a/up", ".."), link("b", "a/up/a/up/..")]), Some(Level::Unsafe));
+        assert_eq!(worst(&[link("x", "y"), link("y", "x")]), Some(Level::LookFirst));
     }
 
     #[test]
@@ -528,7 +536,7 @@ mod tests {
             entries.push(file(&format!("{deep}{i}")));
             entries.push(link(&format!("x{i}"), &"b/".repeat(2_000)));
         }
-        findings(&entries);
+        findings(&entries, false);
         // The old way took hours here; debug builds are about 20 times slower than release.
         let limit = if cfg!(debug_assertions) { 60 } else { 5 };
         assert!(start.elapsed().as_secs() < limit, "{:?}", start.elapsed());
@@ -555,14 +563,8 @@ mod tests {
 
     #[test]
     fn writing_through_a_link() {
-        assert_eq!(
-            worst(&[link("dir", "."), file("dir/x")]),
-            Some(Level::Unsafe)
-        );
-        assert_eq!(
-            worst(&[link("Dir", "."), file("dir/x")]),
-            Some(Level::Unsafe)
-        );
+        assert_eq!(worst(&[link("dir", "."), file("dir/x")]), Some(Level::Unsafe));
+        assert_eq!(worst(&[link("Dir", "."), file("dir/x")]), Some(Level::Unsafe));
     }
 
     #[test]

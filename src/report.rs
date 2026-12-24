@@ -4,6 +4,7 @@ use crate::Check;
 use crate::entry::Kind;
 use crate::finding::{Answer, Level};
 use crate::names::{is_hidden_char, quote};
+use crate::unpack::Unpacked;
 use anstyle::{AnsiColor, Style};
 use serde_json::{Value, json};
 use std::fmt::Write;
@@ -19,21 +20,11 @@ pub fn text(check: &Check, file: &str, list: bool) -> String {
         Answer::Damaged | Answer::UnsafeToUnpack => AnsiColor::Red,
     };
     let style = Style::new().bold().fg_color(Some(color.into()));
-    let mut out = format!(
-        "{style}{}{style:#}  {}\n",
-        check.answer.label(),
-        clean(file)
-    );
+    let mut out = format!("{style}{}{style:#}  {}\n", check.answer.label(), clean(file));
     wrap(&mut out, 4, &summary(check));
-    wrap(&mut out, 4, meaning(check.answer));
+    wrap(&mut out, 4, meaning(check));
 
-    for level in [
-        Level::Unsafe,
-        Level::Damaged,
-        Level::CantTell,
-        Level::LookFirst,
-        Level::Note,
-    ] {
+    for level in [Level::Unsafe, Level::Damaged, Level::CantTell, Level::LookFirst, Level::Note] {
         let group: Vec<_> = check.findings.iter().filter(|f| f.level == level).collect();
         if group.is_empty() {
             continue;
@@ -54,11 +45,7 @@ pub fn text(check: &Check, file: &str, list: bool) -> String {
             wrap(&mut out, 2, &line);
         }
         if group.len() > SHOWN {
-            let _ = writeln!(
-                out,
-                "  ...and {} more (--json shows all)",
-                group.len() - SHOWN
-            );
+            let _ = writeln!(out, "  ...and {} more (--json shows all)", group.len() - SHOWN);
         }
     }
 
@@ -67,16 +54,17 @@ pub fn text(check: &Check, file: &str, list: bool) -> String {
         for e in &check.entries {
             let size = e.size.map_or_else(|| "?".to_owned(), bytes);
             let name = match &e.kind {
-                Kind::Link(target) => format!("{} -> {}", shown(&e.name), shown(target)),
+                Kind::Link(target) | Kind::HardLink(target) => format!("{} -> {}", shown(&e.name), shown(target)),
                 _ => shown(&e.name),
             };
             let kind = match e.kind {
                 Kind::File => "file",
                 Kind::Folder => "folder",
                 Kind::Link(_) => "link",
+                Kind::HardLink(_) => "2nd name",
                 Kind::Special => "special",
             };
-            let _ = writeln!(out, "  {kind:<7} {size:>10}  {name}");
+            let _ = writeln!(out, "  {kind:<8} {size:>10}  {name}");
         }
     }
     out
@@ -86,7 +74,7 @@ fn summary(check: &Check) -> String {
     let count = |kind: fn(&Kind) -> bool| check.entries.iter().filter(|e| kind(&e.kind)).count();
     let files = count(|k| matches!(k, Kind::File));
     let folders = count(|k| matches!(k, Kind::Folder));
-    let links = count(|k| matches!(k, Kind::Link(_)));
+    let links = count(|k| matches!(k, Kind::Link(_) | Kind::HardLink(_)));
     let mut parts = vec![format!("{}, {}", check.format, plural(files, "file"))];
     if folders > 0 {
         parts.push(plural(folders, "folder"));
@@ -97,37 +85,49 @@ fn summary(check: &Check) -> String {
     let unpacked: u64 = check.entries.iter().filter_map(|e| e.size).sum();
     let unmeasured = check.entries.iter().filter(|e| e.size.is_none()).count();
     let rest = if unmeasured > 0 {
-        format!(
-            " {} not measured.",
-            if unmeasured == 1 {
-                "1 entry was".to_owned()
-            } else {
-                format!("{unmeasured} entries were")
-            }
-        )
+        format!(" {} not measured.", if unmeasured == 1 { "1 entry was".to_owned() } else { format!("{unmeasured} entries were") })
     } else {
         String::new()
     };
-    format!(
-        "{}; {} unpacked from {}.{rest}",
-        parts.join(", "),
-        bytes(unpacked),
-        bytes(check.file_size)
-    )
+    format!("{}; {} unpacked from {}.{rest}", parts.join(", "), bytes(unpacked), bytes(check.file_size))
 }
 
-fn meaning(answer: Answer) -> &'static str {
-    match answer {
+fn meaning(check: &Check) -> &'static str {
+    match check.answer {
+        Answer::NothingWrongFound if !check.has_checksums => {
+            "Nothing is hidden and nothing would land outside the folder. This format has no checksums, so damage inside a file would not show. This does not look for malware."
+        }
         Answer::NothingWrongFound => {
-            "Every entry was unpacked in memory and matches its checksum. Nothing is hidden and nothing would land outside the folder. This does not look for malware."
+            "Everything was unpacked in memory and matches its checksums. Nothing is hidden and nothing would land outside the folder. This does not look for malware."
         }
-        Answer::LookFirst => {
-            "Nothing would land outside the folder, but read these before unpacking."
-        }
+        Answer::LookFirst => "Nothing would land outside the folder, but read these before unpacking.",
         Answer::CantTell => "Part of the archive could not be checked.",
         Answer::Damaged => "Part of the archive is broken or missing.",
         Answer::UnsafeToUnpack => "Do not unpack this with ordinary tools.",
     }
+}
+
+/// What was unpacked, and what was not.
+pub fn unpacked(done: &Unpacked, folder: &str) -> String {
+    let mut parts = vec![plural(done.files as usize, "file")];
+    if done.folders > 0 {
+        parts.push(plural(done.folders as usize, "folder"));
+    }
+    if done.links > 0 {
+        parts.push(plural(done.links as usize, "link"));
+    }
+    let mut out = String::from("\n");
+    wrap(&mut out, 0, &format!("Unpacked {} ({}) into {folder}", parts.join(", "), bytes(done.bytes)));
+    if !done.left_out.is_empty() {
+        out.push_str("\nLeft out:\n");
+        for (name, why) in done.left_out.iter().take(SHOWN) {
+            wrap(&mut out, 2, &format!("{}: {why}", shown(name)));
+        }
+        if done.left_out.len() > SHOWN {
+            let _ = writeln!(out, "  ...and {} more (--json shows all)", done.left_out.len() - SHOWN);
+        }
+    }
+    out
 }
 
 pub fn json(check: &Check, file: &str, list: bool) -> Value {
@@ -140,6 +140,7 @@ pub fn json(check: &Check, file: &str, list: bool) -> Value {
         "entries_count": check.entries.len(),
         "unpacked": unpacked,
         "size": check.file_size,
+        "has_checksums": check.has_checksums,
         "findings": check.findings,
     });
     if list {
@@ -149,11 +150,7 @@ pub fn json(check: &Check, file: &str, list: bool) -> Value {
 }
 
 fn plural(n: usize, word: &str) -> String {
-    if n == 1 {
-        format!("1 {word}")
-    } else {
-        format!("{n} {word}s")
-    }
+    if n == 1 { format!("1 {word}") } else { format!("{n} {word}s") }
 }
 
 fn capital(text: &str) -> String {
@@ -166,11 +163,7 @@ fn capital(text: &str) -> String {
 
 /// A name as it is safe to print: quoted when it holds anything that could fool the terminal.
 pub fn shown(name: &str) -> String {
-    if name.is_empty()
-        || name.chars().any(is_hidden_char)
-        || name.starts_with(' ')
-        || name.ends_with(' ')
-    {
+    if name.is_empty() || name.chars().any(is_hidden_char) || name.starts_with(' ') || name.ends_with(' ') {
         quote(name)
     } else {
         name.to_owned()
@@ -209,7 +202,5 @@ fn wrap(out: &mut String, indent: usize, text: &str) {
 }
 
 pub fn clean(text: &str) -> String {
-    text.chars()
-        .map(|c| if is_hidden_char(c) { '\u{fffd}' } else { c })
-        .collect()
+    text.chars().map(|c| if is_hidden_char(c) { '\u{fffd}' } else { c }).collect()
 }

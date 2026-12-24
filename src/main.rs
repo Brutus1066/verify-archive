@@ -1,12 +1,14 @@
 use clap::Parser;
-use std::io::Write;
-use std::path::PathBuf;
+use serde_json::{Value, json};
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use verify_archive::report::{self, clean};
+use verify_archive::unpack::unpack;
 use verify_archive::{Limits, check};
 
-/// Say whether a zip is safe to unpack, including files hidden from normal tools.
-/// Writes nothing.
+/// Say whether a zip or tar is safe to unpack, including files hidden from normal tools, and
+/// unpack it safely. Without --unpack nothing is written.
 #[derive(Parser)]
 #[command(
     version,
@@ -14,29 +16,34 @@ use verify_archive::{Limits, check};
   0  NOTHING WRONG FOUND  everything read, checksums match, nothing found
   1  UNSAFE TO UNPACK     would write outside the folder, hidden or conflicting contents
   1  DAMAGED              broken or cut off
+  2  CAN'T TELL           encrypted, unsupported, a limit was reached, or an error
   3  LOOK FIRST           allowed, but read the notes first
-  4  CAN'T TELL           encrypted, unsupported, or a limit was reached
-  2  error
 
+With several archives, the most serious one decides: 1, then 2, then 3.
 It does not look for malware.
 
 Examples:
   verify-archive download.zip
-  verify-archive --list --json release.zip"
+  verify-archive release.tar.gz --unpack release
+  verify-archive --json *.zip"
 )]
 struct Cli {
-    /// The archive to check.
-    file: PathBuf,
+    /// The archives to check: zip, tar, tar.gz, tar.bz2, tar.xz, tar.zst.
+    #[arg(required = true, value_name = "ARCHIVE")]
+    files: Vec<PathBuf>,
+    /// Unpack into this new or empty folder, unless the answer is UNSAFE, DAMAGED or CAN'T TELL.
+    #[arg(long, value_name = "FOLDER")]
+    unpack: Option<PathBuf>,
     /// Most bytes to unpack in memory while checking, like 500M or 16G.
     #[arg(long, value_name = "SIZE", default_value = "16G", value_parser = parse_size)]
     max_size: u64,
-    /// Most minutes to spend checking.
+    /// Most minutes to spend on one archive.
     #[arg(long, value_name = "MINUTES", default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..=10_000))]
     max_time: u64,
     /// Also list every entry.
     #[arg(long)]
     list: bool,
-    /// Print JSON instead of text.
+    /// Print JSON instead of text. Several archives give a list.
     #[arg(long)]
     json: bool,
 }
@@ -63,31 +70,101 @@ fn parse_size(text: &str) -> Result<u64, String> {
         .ok_or_else(|| "use a number with K, M, G or T, like 500M".into())
 }
 
-fn main() -> ExitCode {
-    let cli = Cli::parse();
-    let limits = Limits {
-        max_size: cli.max_size,
-        max_seconds: cli.max_time * 60,
-        ..Limits::default()
-    };
-    let shown = cli.file.display().to_string();
-    let result = match check(&cli.file, &limits) {
+/// What one archive came to: text or JSON to print, and an exit code.
+struct Outcome {
+    text: String,
+    json: Value,
+    error: Option<String>,
+    code: u8,
+}
+
+fn one(cli: &Cli, file: &Path, limits: &Limits) -> Outcome {
+    let shown = file.display().to_string();
+    let result = match check(file, limits) {
         Ok(result) => result,
-        Err(error) => {
-            let _ = writeln!(anstream::stderr(), "error: {}: {}", clean(&shown), error);
-            return ExitCode::from(2);
+        Err(e) => {
+            let error = format!("{}: {e}", clean(&shown));
+            return Outcome {
+                text: String::new(),
+                json: json!({ "file": shown, "error": e.to_string(), "exit_code": 2 }),
+                error: Some(error),
+                code: 2,
+            };
         }
     };
-    let mut out = anstream::stdout().lock();
-    let written = if cli.json {
-        writeln!(out, "{:#}", report::json(&result, &shown, cli.list))
-    } else {
-        write!(out, "{}", report::text(&result, &shown, cli.list))
+    let mut out = Outcome {
+        text: report::text(&result, &shown, cli.list),
+        json: report::json(&result, &shown, cli.list),
+        error: None,
+        code: result.answer.exit_code(),
     };
-    if written.is_err() {
+    if let Some(folder) = &cli.unpack {
+        let to = folder.display().to_string();
+        match unpack(file, &result, limits, folder) {
+            Ok(done) => {
+                out.text += &report::unpacked(&done, &to);
+                if !done.left_out.is_empty() {
+                    out.code = 3;
+                }
+                out.json["unpacked_to"] = json!(to);
+                out.json["unpacked_files"] = json!(done);
+            }
+            Err(failed) => {
+                let mut why = clean(&failed.why);
+                if failed.written > 0 {
+                    why += &format!("; {} files are already in {}", failed.written, clean(&to));
+                }
+                // The answer itself may already say more than "could not".
+                if matches!(out.code, 0 | 3) {
+                    out.code = 2;
+                }
+                out.json["unpack_error"] = json!(why);
+                out.error = Some(why);
+            }
+        }
+    }
+    out.json["exit_code"] = json!(out.code);
+    out
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    if cli.unpack.is_some() && cli.files.len() > 1 {
+        let _ = writeln!(anstream::stderr(), "error: --unpack takes one archive at a time");
         return ExitCode::from(2);
     }
-    ExitCode::from(result.answer.exit_code())
+    let limits = Limits { max_size: cli.max_size, max_seconds: cli.max_time * 60, ..Limits::default() };
+    let mut code = 0;
+    let mut list = Vec::new();
+    let mut out = anstream::stdout().lock();
+    let mut written: io::Result<()> = Ok(());
+    for (i, file) in cli.files.iter().enumerate() {
+        let outcome = one(&cli, file, &limits);
+        // 1 weighs more than 2, and 2 more than 3.
+        code = match (code, outcome.code) {
+            (0, new) => new,
+            (old, 0) => old,
+            (old, new) => old.min(new),
+        };
+        if cli.json {
+            list.push(outcome.json);
+        } else {
+            let gap = if i > 0 && !outcome.text.is_empty() { "\n" } else { "" };
+            written = written.and_then(|()| write!(out, "{gap}{}", outcome.text)).and_then(|()| out.flush());
+            if let Some(error) = outcome.error {
+                let _ = writeln!(anstream::stderr(), "error: {error}");
+            }
+        }
+    }
+    if cli.json {
+        let value = if cli.files.len() == 1 { list.remove(0) } else { Value::Array(list) };
+        written = writeln!(out, "{value:#}");
+    }
+    match written {
+        // Nobody reads on, as with "| head". The answer stands.
+        Err(e) if e.kind() != ErrorKind::BrokenPipe => ExitCode::from(2),
+        _ => ExitCode::from(code),
+    }
 }
 
 #[cfg(test)]

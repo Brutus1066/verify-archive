@@ -25,11 +25,7 @@ pub struct Finding {
 
 impl Finding {
     pub fn new(level: Level, entry: Option<&str>, text: impl Into<String>) -> Self {
-        Self {
-            level,
-            entry: entry.map(str::to_owned),
-            text: text.into(),
-        }
+        Self { level, entry: entry.map(str::to_owned), text: text.into() }
     }
 }
 
@@ -69,7 +65,7 @@ impl Answer {
             Self::NothingWrongFound => 0,
             Self::UnsafeToUnpack | Self::Damaged => 1,
             Self::LookFirst => 3,
-            Self::CantTell => 4,
+            Self::CantTell => 2,
         }
     }
 }

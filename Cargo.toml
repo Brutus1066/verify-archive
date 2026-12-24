@@ -1,25 +1,32 @@
 [package]
 name = "verify-archive"
-version = "0.1.0"
+version = "1.0.0"
 authors = ["LAZYFROG"]
 edition = "2024"
 rust-version = "1.89"
-description = "Say whether a zip is safe to unpack, including files hidden from normal tools."
+description = "Is this zip or tar safe to unpack? Finds hidden, conflicting and escaping files, and unpacks safely."
 repository = "https://github.com/Brutus1066/verify-archive"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
-keywords = ["zip", "archive", "security", "zip-slip", "verify"]
+keywords = ["zip", "tar", "archive", "security", "zip-slip"]
 categories = ["command-line-utilities", "compression"]
 include = ["src/", "tests/", "README.md", "CHANGELOG.md", "LICENSE-*"]
 
 [dependencies]
 anstream = "1.0.1"
 anstyle = "1.0.15"
+bzip2 = "0.6.1"
 clap = { version = "4.6.10", features = ["derive"] }
 crc32fast = "1.5.6"
-flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", "optimization", "xz"] }
+ruzstd = "0.9.1"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+unicode-normalization = "0.1.26"
+
+[dev-dependencies]
+tempfile = "3.27.0"
 
 [profile.release]
 lto = true
