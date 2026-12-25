@@ -1,6 +1,6 @@
 [package]
 name = "verify-archive"
-version = "1.0.0"
+version = "1.0.1"
 authors = ["LAZYFROG"]
 edition = "2024"
 rust-version = "1.89"
@@ -23,6 +23,7 @@ lzma-rust2 = { version = "0.27.0", default-features = false, features = ["std", 
 ruzstd = "0.9.1"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+wild = "2.2.1"
 unicode-normalization = "0.1.26"
 
 [dev-dependencies]

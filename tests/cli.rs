@@ -58,3 +58,15 @@ fn unpacking() {
     assert!(text(&again.stderr).contains("not empty"));
     assert_eq!(run(&["basic.zip", "gnu.tar.gz", "--unpack", to]).status.code(), Some(2));
 }
+
+/// Other systems do this in the shell.
+#[cfg(windows)]
+#[test]
+fn wildcards() {
+    let all = run(&["--json", "*.zip"]);
+    let list: serde_json::Value = serde_json::from_slice(&all.stdout).unwrap();
+    let zips = std::fs::read_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")).unwrap();
+    let zips = zips.filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "zip")).count();
+    assert!(zips > 2);
+    assert_eq!(list.as_array().unwrap().len(), zips);
+}

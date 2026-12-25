@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.1 - 2026-12-25
+
+Fixed:
+
+- `verify-archive *.zip` works on Windows, where the terminal leaves the wildcard to the program.
+
 ## 1.0.0 - 2026-12-24
 
 **Update if you rely on 0.1.0.** It answered NOTHING WRONG FOUND for zips built with some of the tricks below.

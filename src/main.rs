@@ -128,7 +128,8 @@ fn one(cli: &Cli, file: &Path, limits: &Limits) -> Outcome {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    // Windows leaves "*.zip" to the program.
+    let cli = Cli::parse_from(wild::args_os());
     if cli.unpack.is_some() && cli.files.len() > 1 {
         let _ = writeln!(anstream::stderr(), "error: --unpack takes one archive at a time");
         return ExitCode::from(2);
